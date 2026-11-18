@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import os
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Iterable, Mapping
 
 import numpy as np
@@ -53,6 +56,7 @@ def _minute_reducer_calls(expression: str) -> list[str]:
     return sorted({call for call in calls if not any(call != outer and call in outer for outer in calls)}, key=len, reverse=True)
 
 
+@lru_cache(maxsize=1)
 def _globals() -> dict:
     values = {"np": np, "pd": pd}
     for module in (function_lib, operators):
@@ -60,14 +64,21 @@ def _globals() -> dict:
             value = getattr(module, name)
             if not name.startswith("_") and callable(value):
                 values[name] = value
+    values["__builtins__"] = {}
     return values
 
 
-def _evaluate(expression: str, frame: pd.DataFrame):
-    parsed = parse_symbol(expression, frame.columns)
+@lru_cache(maxsize=256)
+def _compile_expression(expression: str, columns: tuple[str, ...]):
+    parsed = parse_symbol(expression, columns)
     parsed = parse_expression(parsed)
-    parsed = replace_data_column_tokens(parsed, frame.columns)
-    return eval(parsed, {**_globals(), "df": frame, "__builtins__": {}})
+    parsed = replace_data_column_tokens(parsed, columns)
+    return compile(parsed, "<minute-expression>", "eval")
+
+
+def _evaluate(expression: str, frame: pd.DataFrame):
+    code = _compile_expression(expression, tuple(map(str, frame.columns)))
+    return eval(code, _globals(), {"df": frame})
 
 
 @dataclass
@@ -94,8 +105,10 @@ class MinuteExecutionReport:
 class MinuteFactorEngine:
     """Two-stage executor: minute subexpressions first, then the existing daily expression."""
 
-    def __init__(self, provider=None):
+    def __init__(self, provider=None, max_workers: int | None = None):
         self.provider = provider
+        configured_workers = max_workers if max_workers is not None else os.environ.get("MINUTE_READ_WORKERS", "4")
+        self.max_workers = max(1, min(int(configured_workers), 4))
         self.last_report = MinuteExecutionReport(issues=[])
 
     def _provider(self):
@@ -155,24 +168,48 @@ class MinuteFactorEngine:
             arrays = {name: np.full(len(daily_frame), np.nan, dtype=np.float64) for name in temp_names.values()}
             issue_counts: Counter = Counter()
             all_dates = daily_frame.index.get_level_values("datetime")
+            jobs = []
             for instrument, positions in daily_frame.groupby(level="instrument", sort=False).indices.items():
-                if not is_sh_sz_a_share(instrument):
-                    continue
-                stock_dates = [pd.Timestamp(value).normalize() for value in all_dates.take(positions)]
+                if is_sh_sz_a_share(instrument):
+                    stock_dates = [pd.Timestamp(value).normalize() for value in all_dates.take(positions)]
+                    jobs.append((str(instrument), positions, stock_dates))
+                    requested += len(stock_dates)
+
+            def calculate_stock(job):
+                instrument, positions, stock_dates = job
                 position_by_date = dict(zip(stock_dates, positions))
-                requested += len(stock_dates)
+                frames = []
+                stock_issues: Counter = Counter()
                 for day in provider.iter_stock_days(instrument, stock_dates, required_fields):
                     for issue in day.issues:
-                        issue_counts[issue.reason.split(":", 1)[0]] += 1
-                    if day.frame.empty:
-                        continue
-                    date = pd.Timestamp(day.frame.index.get_level_values("datetime")[0]).normalize()
-                    position = position_by_date[date]
-                    valid += 1
-                    for call, temp_name in temp_names.items():
-                        value = _evaluate(call, day.frame)
-                        value = _as_daily_series(value, day.frame.index.droplevel("minute").unique(), temp_name)
-                        arrays[temp_name][position] = value.iloc[0]
+                        stock_issues[issue.reason.split(":", 1)[0]] += 1
+                    if not day.frame.empty:
+                        frames.append(day.frame)
+                if not frames:
+                    return 0, stock_issues, {}
+
+                # Keep only one stock's requested history in memory. Minute operators
+                # already group by (date, instrument), so all valid days can be
+                # evaluated in one vectorized call without crossing day boundaries.
+                stock_frame = pd.concat(frames, copy=False)
+                stock_index = stock_frame.index.droplevel("minute").unique()
+                stock_values = {}
+                for call, temp_name in temp_names.items():
+                    value = _as_daily_series(_evaluate(call, stock_frame), stock_index, temp_name)
+                    stock_values[temp_name] = [
+                        (position_by_date[pd.Timestamp(index[0]).normalize()], float(item))
+                        for index, item in value.items()
+                    ]
+                return len(frames), stock_issues, stock_values
+
+            workers = min(self.max_workers, len(jobs)) or 1
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="minute-stock") as executor:
+                for stock_valid, stock_issues, stock_values in executor.map(calculate_stock, jobs):
+                    valid += stock_valid
+                    issue_counts.update(stock_issues)
+                    for temp_name, values in stock_values.items():
+                        for position, value in values:
+                            arrays[temp_name][position] = value
             minute_values = {name: pd.Series(values, index=daily_frame.index) for name, values in arrays.items()}
         else:
             issue_counts = None

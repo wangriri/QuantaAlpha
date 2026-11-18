@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+import threading
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -8,7 +10,8 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from quantaalpha.factors.minute.engine import MinuteFactorEngine
+from quantaalpha.factors.minute.engine import MinuteFactorEngine, _compile_expression
+from quantaalpha.factors.coder.expr_parser import parse_expression
 from pymongo.errors import AutoReconnect
 import yaml
 
@@ -166,6 +169,48 @@ class MinuteEngineTest(unittest.TestCase):
         self.assertEqual(len(provider.calls), 2)
         self.assertEqual(result.notna().sum(), 4)
         self.assertAlmostEqual(result.iloc[0], 2.0)
+
+    def test_streaming_formulas_are_compiled_once_for_all_stocks_and_days(self):
+        _compile_expression.cache_clear()
+        provider = FakeStreamingProvider()
+        with patch("quantaalpha.factors.minute.engine.parse_expression", wraps=parse_expression) as parser:
+            MinuteFactorEngine(provider, max_workers=2).calculate(
+                "x", "M_SESSION_RETURN($m_close) * $pe_ttm", self.daily
+            )
+        # One compilation for the minute reducer and one for the rewritten daily expression.
+        self.assertEqual(parser.call_count, 2)
+
+    def test_streaming_stocks_use_bounded_parallel_workers(self):
+        class ConcurrentProvider(FakeStreamingProvider):
+            def __init__(self):
+                super().__init__()
+                self.active = 0
+                self.max_active = 0
+                self.lock = threading.Lock()
+
+            def iter_stock_days(self, instrument, trade_dates, minute_columns):
+                with self.lock:
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+                time.sleep(0.02)
+                try:
+                    yield from super().iter_stock_days(instrument, trade_dates, minute_columns)
+                finally:
+                    with self.lock:
+                        self.active -= 1
+
+        instruments = ["sh600000", "sh600036", "sz000001", "sz300750"]
+        index = pd.MultiIndex.from_product(
+            [pd.to_datetime(["2024-01-02", "2024-01-03"]), instruments],
+            names=["datetime", "instrument"],
+        )
+        daily = pd.DataFrame({"$pe_ttm": np.arange(len(index)) + 1.0}, index=index)
+        provider = ConcurrentProvider()
+        result = MinuteFactorEngine(provider, max_workers=4).calculate(
+            "x", "M_SESSION_RETURN($m_close) * $pe_ttm", daily
+        )
+        self.assertEqual(result.notna().sum(), len(index))
+        self.assertEqual(provider.max_active, 4)
 
     def test_same_day_audit_window_is_only_used_for_safe_formulas(self):
         simple = "RANK(M_SESSION_RETURN(M_SLICE($m_close,1430,1500))) * RANK($pe_ttm)"
