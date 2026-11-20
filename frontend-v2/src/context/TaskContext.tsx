@@ -19,6 +19,7 @@ import {
   startMining as apiStartMining,
   getMiningStatus,
   cancelMining as apiCancelMining,
+  resumeMining as apiResumeMining,
   startEvaluation as apiStartEvaluation,
   getEvaluationStatus,
   cancelEvaluation as apiCancelEvaluation,
@@ -60,6 +61,7 @@ interface TaskContextValue {
   miningIcTimeSeries: TimeSeriesData[];
   startMining: (config: TaskConfig) => void;
   stopMining: () => void;
+  resumeMining: () => void;
   resetMiningTask: () => void;
 
   // ---- Backtest ----
@@ -510,6 +512,42 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ));
   }, [miningTask, backendAvailable]);
 
+  const resumeMining = useCallback(async () => {
+    if (!miningTask || !backendAvailable) return;
+    try {
+      const response = await apiResumeMining(miningTask.taskId);
+      if (!response.success || !response.data) throw new Error(response.error || '恢复任务失败');
+      setMiningTask(response.data.task as Task);
+      miningWsRef.current?.close();
+      miningWsRef.current = connectMiningWs(
+        miningTask.taskId,
+        handleMiningWsMessage,
+        () => {
+          getMiningStatus(miningTask.taskId).then((result) => {
+            if (result.data?.task) setMiningTask(result.data.task as Task);
+          });
+        },
+      );
+      if (miningPollingRef.current) clearInterval(miningPollingRef.current);
+      miningPollingRef.current = setInterval(async () => {
+        try {
+          const result = await getMiningStatus(miningTask.taskId);
+          if (!result.data?.task) return;
+          const task = result.data.task as Task;
+          setMiningTask(task);
+          if (['completed', 'failed', 'cancelled'].includes(task.status)) {
+            clearInterval(miningPollingRef.current!);
+            miningPollingRef.current = null;
+          }
+        } catch {
+          // WebSocket remains the primary update path.
+        }
+      }, 10000);
+    } catch (error) {
+      console.error('Failed to resume mining task:', error);
+    }
+  }, [miningTask, backendAvailable, handleMiningWsMessage]);
+
   // Reset mining task
   const resetMiningTask = useCallback(() => {
     // Ensure stopped first
@@ -667,6 +705,7 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
     miningIcTimeSeries,
     startMining,
     stopMining,
+    resumeMining,
     resetMiningTask,
 
     // ---- Backtest ----

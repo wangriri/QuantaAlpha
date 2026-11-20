@@ -137,7 +137,9 @@ class LoopBase:
                     self.loop_idx += 1
                     self.loop_prev_out = {}
                     pbar.reset()  # reset the progress bar for the next loop
-                self.dump(self.session_folder / f"{li}" / f"{si}_{name}")  # save a snapshot after the session
+                session_path = self.session_folder / f"{li}" / f"{si}_{name}"
+                self.dump(session_path)  # save a snapshot after the session
+                logger.info(f"Session checkpoint saved: {session_path}")
                 
                 if stop_event is not None and stop_event.is_set():
                     # break

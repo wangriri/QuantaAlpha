@@ -1597,7 +1597,7 @@ async def _broadcast(task_id: str, message: Dict[str, Any]):
 
 # ========================== Mining Process ==========================
 
-async def _run_mining(task_id: str, req: MiningStartRequest):
+async def _run_mining(task_id: str, req: MiningStartRequest, resume_session: Optional[str] = None):
     """
     Launch the actual QuantaAlpha mining experiment as a subprocess
     and stream its output over WebSocket.
@@ -1621,7 +1621,9 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
         env["FACTOR_CoSTEER_PYTHON_BIN"] = str(Path(sys.executable))
 
         # Use experiment_id as suffix to guarantee isolation
-        experiment_id = f"exp_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        experiment_id = task.get("experimentId") if resume_session else None
+        experiment_id = experiment_id or f"exp_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        task["experimentId"] = experiment_id
         env["EXPERIMENT_ID"] = experiment_id
         selected_prompt_pack = req.promptPack
         
@@ -1634,8 +1636,10 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
         env["FACTOR_LIBRARY_SUFFIX"] = req.librarySuffix
 
         results_base = dotenv.get("DATA_RESULTS_DIR", str(PROJECT_ROOT / "data" / "results"))
-        env["WORKSPACE_PATH"] = f"{results_base}/workspace_{experiment_id}"
-        env["PICKLE_CACHE_FOLDER_PATH_STR"] = f"{results_base}/pickle_cache_{experiment_id}"
+        env["WORKSPACE_PATH"] = task.get("workspacePath") or f"{results_base}/workspace_{experiment_id}"
+        env["PICKLE_CACHE_FOLDER_PATH_STR"] = task.get("cachePath") or f"{results_base}/pickle_cache_{experiment_id}"
+        task["workspacePath"] = env["WORKSPACE_PATH"]
+        task["cachePath"] = env["PICKLE_CACHE_FOLDER_PATH_STR"]
 
         os.makedirs(env["WORKSPACE_PATH"], exist_ok=True)
         os.makedirs(env["PICKLE_CACHE_FOLDER_PATH_STR"], exist_ok=True)
@@ -1729,6 +1733,7 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
             with open(tmp_cfg, "w", encoding="utf-8") as _f:
                 yaml.safe_dump(run_cfg, _f, allow_unicode=True, default_flow_style=False)
             config_path_to_use = str(tmp_cfg)
+            task["configPath"] = config_path_to_use
         except Exception as cfg_err:
             if quick_test:
                 raise
@@ -1740,11 +1745,30 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
         if selected_prompt_pack in _prompt_pack_names():
             env["QUANTAALPHA_PROMPT_PACK"] = selected_prompt_pack
 
-        cmd = [
-            sys.executable, "-m", "quantaalpha.cli", "mine",
-            "--direction", req.direction,
-            "--config_path", config_path_to_use,
-        ]
+        if resume_session:
+            session_path = Path(resume_session).expanduser().resolve()
+            if not session_path.exists():
+                raise RuntimeError(f"Session checkpoint does not exist: {session_path}")
+            match = re.match(r"(\d+)_", session_path.name)
+            completed_step = int(match.group(1)) if match else 2
+            loop_match = re.fullmatch(r"\d+", session_path.parent.name)
+            completed_loop = int(loop_match.group(0)) if loop_match else 0
+            total_steps = max(1, int(req.maxLoops or 1)) * 5
+            completed_steps = completed_loop * 5 + completed_step + 1
+            remaining_steps = max(1, total_steps - completed_steps)
+            env["QUANTAALPHA_RESUME_RUN"] = "1"
+            cmd = [
+                sys.executable, "-m", "quantaalpha.cli", "mine",
+                "--path", str(session_path),
+                "--step_n", str(remaining_steps),
+                "--config_path", config_path_to_use,
+            ]
+        else:
+            cmd = [
+                sys.executable, "-m", "quantaalpha.cli", "mine",
+                "--direction", req.direction,
+                "--config_path", config_path_to_use,
+            ]
 
         task["status"] = "running"
         task["progress"]["phase"] = "planning"
@@ -1815,6 +1839,11 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
                     "data": {"traceRunId": trace_run_id, "traceDir": trace_dir},
                     "timestamp": _now(),
                 })
+
+            if "Session checkpoint saved:" in line:
+                session_path = line.split("Session checkpoint saved:", 1)[1].strip()
+                task["sessionPath"] = session_path
+                task["updatedAt"] = _now()
 
             # Detect phase from log messages
             new_phase = current_phase
@@ -2003,6 +2032,37 @@ async def get_mining_status(task_id: str):
     if task_id not in tasks:
         raise HTTPException(status_code=404, detail="Task not found")
     return ApiResponse(success=True, data={"task": tasks[task_id]})
+
+
+@app.post("/api/v1/mining/{task_id}/resume", response_model=ApiResponse)
+async def resume_mining(task_id: str):
+    """Resume a stopped task from its latest completed workflow step and stock checkpoints."""
+    if task_id not in tasks:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task = tasks[task_id]
+    if task.get("status") not in {"cancelled", "failed"}:
+        raise HTTPException(status_code=409, detail="Only stopped or failed tasks can be resumed")
+    session_path = task.get("sessionPath")
+    if not session_path or not Path(session_path).exists():
+        raise HTTPException(status_code=409, detail="No completed workflow checkpoint is available")
+    req = MiningStartRequest(**task.get("config", {}))
+    task["status"] = "running"
+    task["progress"]["phase"] = "backtesting"
+    task["progress"]["message"] = "正在从股票检查点继续任务..."
+    task["progress"]["timestamp"] = _now()
+    task["updatedAt"] = _now()
+    task["logs"].append({
+        "id": _gen_id(),
+        "timestamp": _now(),
+        "level": "info",
+        "message": f"从会话检查点恢复：{session_path}",
+    })
+    asyncio.create_task(_run_mining(task_id, req, resume_session=session_path))
+    return ApiResponse(
+        success=True,
+        data={"taskId": task_id, "task": task},
+        message="任务已恢复",
+    )
 
 
 @app.delete("/api/v1/mining/{task_id}", response_model=ApiResponse)

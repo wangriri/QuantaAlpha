@@ -442,6 +442,7 @@ export interface Task {
   logs: LogEntry[];
   traceRunId?: string;
   traceDir?: string;
+  sessionPath?: string;
   createdAt: string;
   updatedAt: string;
 }

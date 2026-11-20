@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Iterable, Mapping
@@ -14,8 +14,10 @@ import pandas as pd
 from quantaalpha.backtest.expression_utils import replace_data_column_tokens
 from quantaalpha.factors.coder.expr_parser import parse_expression, parse_symbol
 from quantaalpha.factors.coder import function_lib
+from quantaalpha.log import logger
 
 from . import operators
+from .checkpoint import MinuteCheckpointStore
 from .mongo_reader import MINUTE_COLUMNS, MinuteDataIssue, MongoMinuteProvider, is_sh_sz_a_share
 
 
@@ -87,6 +89,10 @@ class MinuteExecutionReport:
     valid_stock_days: int = 0
     issues: list[MinuteDataIssue] | None = None
     issue_counts: Counter | None = None
+    resumed_stocks: int = 0
+    computed_stocks: int = 0
+    checkpoint_path: str | None = None
+    checkpoint_bytes: int = 0
 
     @property
     def coverage(self) -> float:
@@ -99,16 +105,35 @@ class MinuteExecutionReport:
             "valid_stock_days": self.valid_stock_days,
             "coverage": self.coverage,
             "issue_counts": dict(sorted(reasons.items())),
+            "resumed_stocks": self.resumed_stocks,
+            "computed_stocks": self.computed_stocks,
+            "checkpoint_path": self.checkpoint_path,
+            "checkpoint_bytes": self.checkpoint_bytes,
         }
 
 
 class MinuteFactorEngine:
     """Two-stage executor: minute subexpressions first, then the existing daily expression."""
 
-    def __init__(self, provider=None, max_workers: int | None = None):
+    def __init__(
+        self,
+        provider=None,
+        max_workers: int | None = None,
+        checkpoint_dir: str | os.PathLike | None = None,
+        checkpoint_enabled: bool | None = None,
+    ):
         self.provider = provider
         configured_workers = max_workers if max_workers is not None else os.environ.get("MINUTE_READ_WORKERS", "4")
         self.max_workers = max(1, min(int(configured_workers), 4))
+        self.checkpoint_dir = checkpoint_dir
+        self.checkpoint_enabled = (
+            checkpoint_enabled
+            if checkpoint_enabled is not None
+            else (
+                (provider is None or isinstance(provider, MongoMinuteProvider))
+                and os.environ.get("MINUTE_CHECKPOINT_ENABLED", "1").lower() not in {"0", "false", "no"}
+            )
+        )
         self.last_report = MinuteExecutionReport(issues=[])
 
     def _provider(self):
@@ -162,6 +187,8 @@ class MinuteFactorEngine:
         minute_values = {name: [] for name in temp_names.values()}
         issues: list[MinuteDataIssue] = []
         requested = valid = 0
+        resumed_stocks = computed_stocks = checkpoint_bytes = 0
+        checkpoint_path = None
 
         provider = self._provider()
         if hasattr(provider, "iter_stock_days"):
@@ -175,9 +202,15 @@ class MinuteFactorEngine:
                     jobs.append((str(instrument), positions, stock_dates))
                     requested += len(stock_dates)
 
+            # Avoid duplicate first-use compilation when several worker threads
+            # encounter the same reducer at the same time.
+            minute_column_key = tuple(required_fields)
+            for call in temp_names:
+                _compile_expression(call, minute_column_key)
+
             def calculate_stock(job):
                 instrument, positions, stock_dates = job
-                position_by_date = dict(zip(stock_dates, positions))
+                date_offset = {date: offset for offset, date in enumerate(stock_dates)}
                 frames = []
                 stock_issues: Counter = Counter()
                 for day in provider.iter_stock_days(instrument, stock_dates, required_fields):
@@ -186,7 +219,11 @@ class MinuteFactorEngine:
                     if not day.frame.empty:
                         frames.append(day.frame)
                 if not frames:
-                    return 0, stock_issues, {}
+                    empty_values = {
+                        temp_name: np.full(len(stock_dates), np.nan, dtype=np.float64)
+                        for temp_name in temp_names.values()
+                    }
+                    return instrument, positions, stock_dates, 0, stock_issues, empty_values
 
                 # Keep only one stock's requested history in memory. Minute operators
                 # already group by (date, instrument), so all valid days can be
@@ -196,20 +233,73 @@ class MinuteFactorEngine:
                 stock_values = {}
                 for call, temp_name in temp_names.items():
                     value = _as_daily_series(_evaluate(call, stock_frame), stock_index, temp_name)
-                    stock_values[temp_name] = [
-                        (position_by_date[pd.Timestamp(index[0]).normalize()], float(item))
-                        for index, item in value.items()
-                    ]
-                return len(frames), stock_issues, stock_values
+                    aligned = np.full(len(stock_dates), np.nan, dtype=np.float64)
+                    for index, item in value.items():
+                        aligned[date_offset[pd.Timestamp(index[0]).normalize()]] = float(item)
+                    stock_values[temp_name] = aligned
+                return instrument, positions, stock_dates, len(frames), stock_issues, stock_values
 
             workers = min(self.max_workers, len(jobs)) or 1
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="minute-stock") as executor:
-                for stock_valid, stock_issues, stock_values in executor.map(calculate_stock, jobs):
-                    valid += stock_valid
-                    issue_counts.update(stock_issues)
-                    for temp_name, values in stock_values.items():
-                        for position, value in values:
-                            arrays[temp_name][position] = value
+            checkpoint = None
+            try:
+                if self.checkpoint_enabled and jobs:
+                    checkpoint = MinuteCheckpointStore(
+                        reducers=unique_reducers,
+                        dates=list(dates),
+                        instruments=[job[0] for job in jobs],
+                        row_count=len(daily_frame),
+                        root=self.checkpoint_dir,
+                    )
+                    checkpoint_path = str(checkpoint.path)
+
+                pending_jobs = []
+                for instrument, positions, stock_dates in jobs:
+                    saved = checkpoint.load(instrument, stock_dates) if checkpoint is not None else None
+                    if saved is None or set(saved.values) != set(temp_names.values()):
+                        pending_jobs.append((instrument, positions, stock_dates))
+                        continue
+                    valid += saved.valid_days
+                    issue_counts.update(saved.issue_counts)
+                    resumed_stocks += 1
+                    for temp_name, values in saved.values.items():
+                        arrays[temp_name][positions] = values
+
+                if checkpoint is not None:
+                    logger.info(
+                        "Minute stock checkpoint: "
+                        f"resumed {resumed_stocks}, pending {len(pending_jobs)}, "
+                        f"total {len(jobs)}; path={checkpoint.path}"
+                    )
+
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="minute-stock") as executor:
+                    futures = [executor.submit(calculate_stock, job) for job in pending_jobs]
+                    for future in as_completed(futures):
+                        instrument, positions, stock_dates, stock_valid, stock_issues, stock_values = future.result()
+                        valid += stock_valid
+                        issue_counts.update(stock_issues)
+                        computed_stocks += 1
+                        for temp_name, values in stock_values.items():
+                            arrays[temp_name][positions] = values
+                        if checkpoint is not None:
+                            checkpoint.save(
+                                instrument,
+                                stock_dates,
+                                stock_valid,
+                                stock_issues,
+                                stock_values,
+                            )
+                            if computed_stocks % 50 == 0 or computed_stocks == len(pending_jobs):
+                                logger.info(
+                                    "Minute stock checkpoint progress: "
+                                    f"{resumed_stocks + computed_stocks}/{len(jobs)} stocks"
+                                )
+                if checkpoint is not None:
+                    checkpoint.mark_complete()
+                    checkpoint_bytes = checkpoint.size_bytes()
+            finally:
+                if checkpoint is not None:
+                    checkpoint_bytes = max(checkpoint_bytes, checkpoint.size_bytes())
+                    checkpoint.close()
             minute_values = {name: pd.Series(values, index=daily_frame.index) for name, values in arrays.items()}
         else:
             issue_counts = None
@@ -239,7 +329,16 @@ class MinuteFactorEngine:
             for call, temp_name in temp_names.items():
                 rewritten = rewritten.replace(call, temp_name)
             results[name] = _as_daily_series(_evaluate(rewritten, enriched), enriched.index, name)
-        self.last_report = MinuteExecutionReport(requested, valid, issues, issue_counts)
+        self.last_report = MinuteExecutionReport(
+            requested,
+            valid,
+            issues,
+            issue_counts,
+            resumed_stocks,
+            computed_stocks,
+            checkpoint_path,
+            checkpoint_bytes,
+        )
         return pd.DataFrame(results, index=enriched.index)
 
     def calculate(self, name: str, expression: str, daily_frame: pd.DataFrame) -> pd.Series:

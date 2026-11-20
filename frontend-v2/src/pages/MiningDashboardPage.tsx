@@ -1,5 +1,5 @@
 import React from 'react';
-import { Square, Workflow } from 'lucide-react';
+import { Play, Square, Workflow } from 'lucide-react';
 import { ProgressSidebar } from '@/components/ProgressSidebar';
 import { LiveCharts } from '@/components/LiveCharts';
 import { ChatInput } from '@/components/ChatInput';
@@ -20,6 +20,7 @@ export const MiningDashboardPage: React.FC<MiningDashboardPageProps> = ({ onNavi
     miningDrawdownCurve: drawdownCurve,
     startMining,
     stopMining,
+    resumeMining,
   } = useTaskContext();
 
   // If no task, this page shouldn't be active (or show empty state)
@@ -58,6 +59,16 @@ export const MiningDashboardPage: React.FC<MiningDashboardPageProps> = ({ onNavi
           >
             <Square className="h-4 w-4" />
             停止任务
+          </button>
+        )}
+        {task.status === 'cancelled' && task.sessionPath && (
+          <button
+            onClick={resumeMining}
+            className="flex items-center gap-2 rounded-md border border-primary/40 bg-primary/10 px-4 py-2 text-sm font-medium text-primary transition-colors hover:bg-primary hover:text-primary-foreground"
+            title="从已完成的流程步骤和股票检查点继续"
+          >
+            <Play className="h-4 w-4" />
+            继续任务
           </button>
         )}
         <button

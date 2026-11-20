@@ -70,6 +70,12 @@ export async function cancelMining(taskId: string) {
   return request(`/api/v1/mining/${taskId}`, { method: 'DELETE' });
 }
 
+export async function resumeMining(taskId: string) {
+  return request<{ taskId: string; task: Task }>(`/api/v1/mining/${taskId}/resume`, {
+    method: 'POST',
+  });
+}
+
 export async function listTasks() {
   return request<{ tasks: Task[] }>('/api/v1/mining/tasks/list');
 }

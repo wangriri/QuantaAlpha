@@ -212,6 +212,73 @@ class MinuteEngineTest(unittest.TestCase):
         self.assertEqual(result.notna().sum(), len(index))
         self.assertEqual(provider.max_active, 4)
 
+    def test_completed_stocks_resume_without_reading_mongo_again(self):
+        with TemporaryDirectory() as folder:
+            first_provider = FakeStreamingProvider()
+            first_engine = MinuteFactorEngine(
+                first_provider,
+                max_workers=2,
+                checkpoint_dir=folder,
+                checkpoint_enabled=True,
+            )
+            first = first_engine.calculate(
+                "x", "M_SESSION_RETURN($m_close) * $pe_ttm", self.daily
+            )
+            self.assertEqual(first_engine.last_report.computed_stocks, 2)
+            self.assertEqual(first_engine.last_report.resumed_stocks, 0)
+
+            resumed_provider = FakeStreamingProvider()
+            resumed_engine = MinuteFactorEngine(
+                resumed_provider,
+                max_workers=2,
+                checkpoint_dir=folder,
+                checkpoint_enabled=True,
+            )
+            resumed = resumed_engine.calculate(
+                "x", "M_SESSION_RETURN($m_close) * $pe_ttm", self.daily
+            )
+            pd.testing.assert_series_equal(first, resumed)
+            self.assertEqual(resumed_provider.calls, [])
+            self.assertEqual(resumed_engine.last_report.resumed_stocks, 2)
+            self.assertEqual(resumed_engine.last_report.computed_stocks, 0)
+            self.assertGreater(resumed_engine.last_report.checkpoint_bytes, 0)
+
+    def test_failed_run_keeps_each_completed_stock_for_next_run(self):
+        class FailingSecondStockProvider(FakeStreamingProvider):
+            def iter_stock_days(self, instrument, trade_dates, minute_columns):
+                if instrument == "sz000001":
+                    self.calls.append((instrument, len(trade_dates)))
+                    raise RuntimeError("simulated interrupted read")
+                yield from super().iter_stock_days(instrument, trade_dates, minute_columns)
+
+        with TemporaryDirectory() as folder:
+            interrupted_engine = MinuteFactorEngine(
+                FailingSecondStockProvider(),
+                max_workers=1,
+                checkpoint_dir=folder,
+                checkpoint_enabled=True,
+            )
+            with self.assertRaisesRegex(RuntimeError, "simulated interrupted read"):
+                interrupted_engine.calculate(
+                    "x", "M_SESSION_RETURN($m_close) * $pe_ttm", self.daily
+                )
+
+            resumed_provider = FakeStreamingProvider()
+            resumed_engine = MinuteFactorEngine(
+                resumed_provider,
+                max_workers=1,
+                checkpoint_dir=folder,
+                checkpoint_enabled=True,
+            )
+            resumed = resumed_engine.calculate(
+                "x", "M_SESSION_RETURN($m_close) * $pe_ttm", self.daily
+            )
+
+            self.assertEqual(resumed.notna().sum(), len(self.daily))
+            self.assertEqual(resumed_provider.calls, [("sz000001", 2)])
+            self.assertEqual(resumed_engine.last_report.resumed_stocks, 1)
+            self.assertEqual(resumed_engine.last_report.computed_stocks, 1)
+
     def test_same_day_audit_window_is_only_used_for_safe_formulas(self):
         simple = "RANK(M_SESSION_RETURN(M_SLICE($m_close,1430,1500))) * RANK($pe_ttm)"
         historical = "TS_MEAN(M_SESSION_RETURN($m_close),20) * RANK($pe_ttm)"
