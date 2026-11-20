@@ -328,6 +328,7 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   metrics: (t.metrics && Object.keys(t.metrics).length > 0) ? t.metrics : prev.metrics,
                   traceRunId: t.traceRunId || prev.traceRunId,
                   traceDir: t.traceDir || prev.traceDir,
+                  sessionPath: t.sessionPath || prev.sessionPath,
                   updatedAt: t.updatedAt,
                 };
               });
@@ -490,7 +491,11 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     if (backendAvailable) {
       try {
-        await apiCancelMining(miningTask.taskId);
+        const response = await apiCancelMining(miningTask.taskId);
+        if (response.data?.task) {
+          setMiningTask(response.data.task as Task);
+          return;
+        }
       } catch {
         // ignore
       }

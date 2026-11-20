@@ -67,7 +67,7 @@ export async function getMiningStatus(taskId: string) {
 }
 
 export async function cancelMining(taskId: string) {
-  return request(`/api/v1/mining/${taskId}`, { method: 'DELETE' });
+  return request<{ taskId: string; task: Task }>(`/api/v1/mining/${taskId}`, { method: 'DELETE' });
 }
 
 export async function resumeMining(taskId: string) {

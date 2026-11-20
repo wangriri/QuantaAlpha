@@ -2113,7 +2113,11 @@ async def cancel_mining(task_id: str):
         "data": {"status": "cancelled"},
         "timestamp": _now(),
     })
-    return ApiResponse(success=True, message="任务已取消")
+    return ApiResponse(
+        success=True,
+        data={"taskId": task_id, "task": task},
+        message="任务已取消",
+    )
 
 
 @app.get("/api/v1/mining/tasks/list", response_model=ApiResponse)
