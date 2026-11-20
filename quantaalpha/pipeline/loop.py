@@ -42,7 +42,8 @@ from functools import wraps
 def stop_event_check(func):
     @wraps(func)
     def wrapper(self, *args, **kwargs):
-        if STOP_EVENT is not None and STOP_EVENT.is_set():
+        stop_event = globals().get("STOP_EVENT")
+        if stop_event is not None and stop_event.is_set():
             raise Exception("Operation stopped due to stop_event flag.")
         return func(self, *args, **kwargs)
     return wrapper

@@ -61,7 +61,7 @@ export const MiningDashboardPage: React.FC<MiningDashboardPageProps> = ({ onNavi
             停止任务
           </button>
         )}
-        {task.status === 'cancelled' && task.sessionPath && (
+        {['cancelled', 'failed'].includes(task.status) && task.sessionPath && (
           <button
             onClick={resumeMining}
             className="flex items-center gap-2 rounded-md border border-primary/40 bg-primary/10 px-4 py-2 text-sm font-medium text-primary transition-colors hover:bg-primary hover:text-primary-foreground"
