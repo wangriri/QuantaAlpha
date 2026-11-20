@@ -50,6 +50,7 @@ TACTICAL_CONFIG_PATH = PROJECT_ROOT / "configs" / "tactical_analysis.yaml"
 TACTICAL_GROUP_TEST_DIR = PROJECT_ROOT / "data" / "results" / "tactical_group_tests"
 DEDUP_REPORT_DIR = PROJECT_ROOT / "data" / "results" / "dedup_reports"
 TRACE_ROOT = PROJECT_ROOT / "data" / "run_traces"
+MINING_TASK_STATE_PATH = PROJECT_ROOT / "data" / "results" / "frontend_mining_tasks.json"
 DAILY_FEATURE_PATH = PROJECT_ROOT / "git_ignore_folder" / "factor_implementation_source_data" / "daily_pv.h5"
 DAILY_FEATURE_README_PATH = PROJECT_ROOT / "quantaalpha" / "factors" / "data_template" / "README.md"
 PROMPT_PACKS_DIR = PROJECT_ROOT / "quantaalpha" / "prompting" / "packs"
@@ -430,6 +431,10 @@ class ApiResponse(BaseModel):
     message: Optional[str] = None
 
 
+class MiningResumeRequest(BaseModel):
+    task: Optional[Dict[str, Any]] = None
+
+
 # ========================== In-Memory State ==========================
 
 tasks: Dict[str, Dict[str, Any]] = {}
@@ -444,6 +449,28 @@ def _gen_id() -> str:
 
 def _now() -> str:
     return datetime.now().isoformat()
+
+
+def _persist_mining_tasks() -> None:
+    """Keep control state across backend restarts; logs are bounded elsewhere."""
+    MINING_TASK_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = MINING_TASK_STATE_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(tasks, ensure_ascii=False, default=str), encoding="utf-8")
+    temporary.replace(MINING_TASK_STATE_PATH)
+
+
+def _restore_mining_tasks() -> None:
+    if not MINING_TASK_STATE_PATH.exists():
+        return
+    try:
+        restored = json.loads(MINING_TASK_STATE_PATH.read_text(encoding="utf-8"))
+        if isinstance(restored, dict):
+            tasks.update({str(key): value for key, value in restored.items() if isinstance(value, dict)})
+    except (OSError, json.JSONDecodeError):
+        return
+
+
+_restore_mining_tasks()
 
 
 def _load_dotenv_dict() -> Dict[str, str]:
@@ -1796,6 +1823,7 @@ async def _run_mining(task_id: str, req: MiningStartRequest, resume_session: Opt
             **process_options,
         )
         task["pid"] = proc.pid
+        _persist_mining_tasks()
 
         # Stream stdout line by line
         line_count = 0
@@ -1844,6 +1872,7 @@ async def _run_mining(task_id: str, req: MiningStartRequest, resume_session: Opt
                 session_path = line.split("Session checkpoint saved:", 1)[1].strip()
                 task["sessionPath"] = session_path
                 task["updatedAt"] = _now()
+                _persist_mining_tasks()
 
             # Detect phase from log messages
             new_phase = current_phase
@@ -1941,6 +1970,7 @@ async def _run_mining(task_id: str, req: MiningStartRequest, resume_session: Opt
             task["progress"]["message"] = f"实验失败 (exit code: {exit_code})"
 
         task["updatedAt"] = _now()
+        _persist_mining_tasks()
 
         # Load final factor count from the library JSON
         # Prefer the library file matching the librarySuffix for this experiment
@@ -1957,6 +1987,7 @@ async def _run_mining(task_id: str, req: MiningStartRequest, resume_session: Opt
         task["status"] = "failed"
         task["progress"]["message"] = f"Error: {str(e)}"
         task["updatedAt"] = _now()
+        _persist_mining_tasks()
         await _broadcast(task_id, {
             "type": "error",
             "taskId": task_id,
@@ -2015,6 +2046,7 @@ async def start_mining(req: MiningStartRequest):
         "updatedAt": _now(),
     }
     tasks[task_id] = task
+    _persist_mining_tasks()
 
     # Launch the mining process in background
     asyncio.create_task(_run_mining(task_id, req))
@@ -2035,10 +2067,15 @@ async def get_mining_status(task_id: str):
 
 
 @app.post("/api/v1/mining/{task_id}/resume", response_model=ApiResponse)
-async def resume_mining(task_id: str):
+async def resume_mining(task_id: str, recovery: Optional[MiningResumeRequest] = None):
     """Resume a stopped task from its latest completed workflow step and stock checkpoints."""
     if task_id not in tasks:
-        raise HTTPException(status_code=404, detail="Task not found")
+        recovered = recovery.task if recovery else None
+        if not recovered or recovered.get("taskId") != task_id:
+            raise HTTPException(status_code=404, detail="Task not found")
+        recovered["status"] = "cancelled"
+        tasks[task_id] = recovered
+        _persist_mining_tasks()
     task = tasks[task_id]
     if task.get("status") not in {"cancelled", "failed"}:
         raise HTTPException(status_code=409, detail="Only stopped or failed tasks can be resumed")
@@ -2057,6 +2094,7 @@ async def resume_mining(task_id: str):
         "level": "info",
         "message": f"从会话检查点恢复：{session_path}",
     })
+    _persist_mining_tasks()
     asyncio.create_task(_run_mining(task_id, req, resume_session=session_path))
     return ApiResponse(
         success=True,
@@ -2107,6 +2145,7 @@ async def cancel_mining(task_id: str):
     task["pid"] = None
     task["progress"]["message"] = "任务已停止"
     task["updatedAt"] = _now()
+    _persist_mining_tasks()
     await _broadcast(task_id, {
         "type": "result",
         "taskId": task_id,

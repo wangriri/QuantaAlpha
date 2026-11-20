@@ -88,7 +88,14 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // ==================================================================
   // MINING
   // ==================================================================
-  const [miningTask, setMiningTask] = useState<Task | null>(null);
+  const [miningTask, setMiningTask] = useState<Task | null>(() => {
+    try {
+      const saved = localStorage.getItem('quantaalpha_active_mining_task');
+      return saved ? JSON.parse(saved) as Task : null;
+    } catch {
+      return null;
+    }
+  });
   const [miningEquityCurve, setMiningEquityCurve] = useState<TimeSeriesData[]>([]);
   const [miningDrawdownCurve, setMiningDrawdownCurve] = useState<TimeSeriesData[]>([]);
   const [miningIcTimeSeries, setMiningIcTimeSeries] = useState<TimeSeriesData[]>([]);
@@ -126,6 +133,13 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
     (msg: WsMessage) => {
       setMiningTask((prev) => {
         if (!prev) return prev;
+        if (
+          ['completed', 'failed', 'cancelled'].includes(prev.status) &&
+          msg.type === 'progress' &&
+          !['completed', 'cancelled'].includes(msg.data.phase)
+        ) {
+          return prev;
+        }
         const updated = { ...prev };
         switch (msg.type) {
           case 'progress':
@@ -248,6 +262,25 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [pushMiningDataPoint],
   );
 
+  useEffect(() => {
+    if (miningTask) {
+      localStorage.setItem('quantaalpha_active_mining_task', JSON.stringify(miningTask));
+    } else {
+      localStorage.removeItem('quantaalpha_active_mining_task');
+    }
+  }, [miningTask]);
+
+  useEffect(() => {
+    if (!backendAvailable || !miningTask?.taskId) return;
+    getMiningStatus(miningTask.taskId)
+      .then((response) => {
+        if (response.data?.task) setMiningTask(response.data.task as Task);
+      })
+      .catch(() => {
+        // Keep the locally persisted task visible instead of making controls disappear.
+      });
+  }, [backendAvailable, miningTask?.taskId]);
+
   // Start mining (real backend)
   const startRealMining = useCallback(
     async (config: TaskConfig) => {
@@ -344,8 +377,22 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }, 10000);
       } catch (err: any) {
         console.error('Failed to start mining task:', err);
-        // Fall back to mock
-        startMockMining(config);
+        setMiningTask({
+          taskId: generateId(),
+          status: 'failed',
+          config,
+          progress: {
+            phase: 'failed' as any,
+            currentRound: 0,
+            totalRounds: config.maxRounds || 1,
+            progress: 0,
+            message: `启动失败：${err?.message || '后端不可用'}`,
+            timestamp: new Date().toISOString(),
+          },
+          logs: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
       }
     },
     [handleMiningWsMessage],
@@ -520,7 +567,7 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const resumeMining = useCallback(async () => {
     if (!miningTask || !backendAvailable) return;
     try {
-      const response = await apiResumeMining(miningTask.taskId);
+      const response = await apiResumeMining(miningTask.taskId, miningTask);
       if (!response.success || !response.data) throw new Error(response.error || '恢复任务失败');
       setMiningTask(response.data.task as Task);
       miningWsRef.current?.close();
@@ -567,6 +614,7 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
       miningMockTimerRef.current = null;
     }
     setMiningTask(null);
+    localStorage.removeItem('quantaalpha_active_mining_task');
     setMiningEquityCurve([]);
     setMiningDrawdownCurve([]);
     setMiningIcTimeSeries([]);
