@@ -20,6 +20,7 @@ import {
   getMiningStatus,
   cancelMining as apiCancelMining,
   resumeMining as apiResumeMining,
+  listTasks as apiListTasks,
   startEvaluation as apiStartEvaluation,
   getEvaluationStatus,
   cancelEvaluation as apiCancelEvaluation,
@@ -280,6 +281,32 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Keep the locally persisted task visible instead of making controls disappear.
       });
   }, [backendAvailable, miningTask?.taskId]);
+
+  useEffect(() => {
+    if (!backendAvailable) return;
+    apiListTasks()
+      .then((response) => {
+        const miningTasks = (response.data?.tasks || []).filter(
+          (task) => typeof (task.config as any)?.direction === 'string',
+        );
+        const candidate =
+          miningTasks.find((task) => task.status === 'running') ||
+          miningTasks.find(
+            (task) => ['cancelled', 'failed'].includes(task.status) && Boolean(task.sessionPath),
+          ) ||
+          miningTasks[0];
+        if (!candidate) return;
+        setMiningTask((current) => {
+          if (!current) return candidate;
+          if (current.status === 'running') return current;
+          if (!current.sessionPath && candidate.sessionPath) return candidate;
+          return current;
+        });
+      })
+      .catch(() => {
+        // The locally persisted task remains available while the backend reconnects.
+      });
+  }, [backendAvailable]);
 
   // Start mining (real backend)
   const startRealMining = useCallback(
