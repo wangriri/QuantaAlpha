@@ -1,5 +1,5 @@
 import React from 'react';
-import { Play, Square, Workflow } from 'lucide-react';
+import { Play, Square, Workflow, XCircle } from 'lucide-react';
 import { ProgressSidebar } from '@/components/ProgressSidebar';
 import { LiveCharts } from '@/components/LiveCharts';
 import { ChatInput } from '@/components/ChatInput';
@@ -21,6 +21,7 @@ export const MiningDashboardPage: React.FC<MiningDashboardPageProps> = ({ onNavi
     startMining,
     stopMining,
     resumeMining,
+    endMining,
   } = useTaskContext();
 
   // If no task, this page shouldn't be active (or show empty state)
@@ -69,6 +70,20 @@ export const MiningDashboardPage: React.FC<MiningDashboardPageProps> = ({ onNavi
           >
             <Play className="h-4 w-4" />
             继续任务
+          </button>
+        )}
+        {['cancelled', 'failed'].includes(task.status) && (
+          <button
+            onClick={async () => {
+              if (!window.confirm('结束后这轮任务将不能再继续，但不会删除已生成的因子和运行记录。确定结束吗？')) return;
+              await endMining();
+              onNavigate?.('home');
+            }}
+            className="flex items-center gap-2 rounded-md border border-muted-foreground/30 px-4 py-2 text-sm font-medium text-muted-foreground transition-colors hover:border-red-500/50 hover:text-red-600"
+            title="结束这轮任务，不再显示继续入口"
+          >
+            <XCircle className="h-4 w-4" />
+            结束本轮
           </button>
         )}
         <button

@@ -77,6 +77,12 @@ export async function resumeMining(taskId: string, task: Task) {
   });
 }
 
+export async function endMining(taskId: string) {
+  return request<{ taskId: string }>(`/api/v1/mining/${taskId}/end`, {
+    method: 'POST',
+  });
+}
+
 export async function listTasks() {
   return request<{ tasks: Task[] }>('/api/v1/mining/tasks/list');
 }

@@ -20,6 +20,7 @@ import {
   getMiningStatus,
   cancelMining as apiCancelMining,
   resumeMining as apiResumeMining,
+  endMining as apiEndMining,
   listTasks as apiListTasks,
   startEvaluation as apiStartEvaluation,
   getEvaluationStatus,
@@ -63,6 +64,7 @@ interface TaskContextValue {
   startMining: (config: TaskConfig) => void;
   stopMining: () => void;
   resumeMining: () => void;
+  endMining: () => Promise<void>;
   resetMiningTask: () => void;
 
   // ---- Backtest ----
@@ -647,6 +649,16 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setMiningIcTimeSeries([]);
   }, []);
 
+  // Permanently dismiss a stopped run from the resume queue. Run artifacts and
+  // factor results remain on disk; only the task's recovery eligibility ends.
+  const endMining = useCallback(async () => {
+    if (!miningTask || !['cancelled', 'failed'].includes(miningTask.status)) return;
+    if (backendAvailable) {
+      await apiEndMining(miningTask.taskId);
+    }
+    resetMiningTask();
+  }, [miningTask, backendAvailable, resetMiningTask]);
+
   // ==================================================================
   // SINGLE-FACTOR EVALUATION
   // ==================================================================
@@ -786,6 +798,7 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
     startMining,
     stopMining,
     resumeMining,
+    endMining,
     resetMiningTask,
 
     // ---- Backtest ----

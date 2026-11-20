@@ -2077,6 +2077,8 @@ async def resume_mining(task_id: str, recovery: Optional[MiningResumeRequest] = 
         tasks[task_id] = recovered
         _persist_mining_tasks()
     task = tasks[task_id]
+    if task.get("dismissed"):
+        raise HTTPException(status_code=409, detail="This task has been ended and cannot be resumed")
     if task.get("status") not in {"cancelled", "failed"}:
         raise HTTPException(status_code=409, detail="Only stopped or failed tasks can be resumed")
     session_path = task.get("sessionPath")
@@ -2100,6 +2102,25 @@ async def resume_mining(task_id: str, recovery: Optional[MiningResumeRequest] = 
         success=True,
         data={"taskId": task_id, "task": task},
         message="任务已恢复",
+    )
+
+
+@app.post("/api/v1/mining/{task_id}/end", response_model=ApiResponse)
+async def end_mining(task_id: str):
+    """End a stopped run so it is no longer offered for recovery."""
+    if task_id not in tasks:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task = tasks[task_id]
+    if task.get("status") not in {"cancelled", "failed"}:
+        raise HTTPException(status_code=409, detail="Only stopped or failed tasks can be ended")
+    task["dismissed"] = True
+    task["dismissedAt"] = _now()
+    task["updatedAt"] = _now()
+    _persist_mining_tasks()
+    return ApiResponse(
+        success=True,
+        data={"taskId": task_id},
+        message="本轮任务已结束",
     )
 
 
@@ -2162,7 +2183,11 @@ async def cancel_mining(task_id: str):
 @app.get("/api/v1/mining/tasks/list", response_model=ApiResponse)
 async def list_tasks():
     """List all tasks."""
-    task_list = sorted(tasks.values(), key=lambda t: t["createdAt"], reverse=True)
+    task_list = sorted(
+        (task for task in tasks.values() if not task.get("dismissed")),
+        key=lambda t: t["createdAt"],
+        reverse=True,
+    )
     return ApiResponse(success=True, data={"tasks": task_list})
 
 
