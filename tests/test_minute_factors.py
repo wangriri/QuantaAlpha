@@ -18,7 +18,11 @@ import yaml
 from quantaalpha.factors.minute.mongo_reader import MongoMinuteProvider, MinuteDayResult, is_sh_sz_a_share, normalize_minute_documents
 from quantaalpha.factors.minute.quick_run import prepare_quick_run
 from quantaalpha.factors.coder.factor import stage_minute_debug_hdf
-from quantaalpha.evaluation.source_window import is_same_day_minute_expression, minute_source_start
+from quantaalpha.evaluation.source_window import (
+    is_same_day_minute_expression,
+    minute_history_rows,
+    minute_source_start,
+)
 from quantaalpha.factors.minute.operators import M_DELAY, M_SESSION_RETURN, M_SLICE
 
 
@@ -279,13 +283,32 @@ class MinuteEngineTest(unittest.TestCase):
             self.assertEqual(resumed_engine.last_report.resumed_stocks, 1)
             self.assertEqual(resumed_engine.last_report.computed_stocks, 1)
 
-    def test_same_day_audit_window_is_only_used_for_safe_formulas(self):
+    def test_source_window_is_inferred_from_each_formula(self):
         simple = "RANK(M_SESSION_RETURN(M_SLICE($m_close,1430,1500))) * RANK($pe_ttm)"
         historical = "TS_MEAN(M_SESSION_RETURN($m_close),20) * RANK($pe_ttm)"
         self.assertTrue(is_same_day_minute_expression(simple))
         self.assertFalse(is_same_day_minute_expression(historical))
+        self.assertEqual(minute_history_rows(simple), 0)
+        self.assertEqual(minute_history_rows(historical), 19)
         self.assertEqual(minute_source_start(simple, "2023-01-01"), pd.Timestamp("2022-11-22"))
-        self.assertIsNone(minute_source_start(historical, "2023-01-01"))
+        self.assertEqual(minute_source_start(historical, "2023-01-01"), pd.Timestamp("2022-10-20"))
+
+    def test_source_window_accumulates_nested_operators(self):
+        expression = "TS_MEAN(TS_RANK(M_SESSION_RETURN($m_close),250),20)"
+        self.assertEqual(minute_history_rows(expression), 268)
+        self.assertEqual(minute_source_start(expression, "2023-01-01"), pd.Timestamp("2021-08-23"))
+
+    def test_source_window_uses_longest_branch_in_combined_formulas(self):
+        expression = (
+            "TS_MEAN(M_SESSION_RETURN($m_close),20) + "
+            "TS_ZSCORE(M_SESSION_RETURN($m_close),250)"
+        )
+        self.assertEqual(minute_history_rows(expression), 249)
+        self.assertEqual(minute_source_start(expression, "2023-01-01"), pd.Timestamp("2021-09-24"))
+
+    def test_recursive_or_unknown_operator_keeps_full_history_fallback(self):
+        self.assertIsNone(minute_source_start("EMA(M_SESSION_RETURN($m_close),20)", "2023-01-01"))
+        self.assertIsNone(minute_source_start("CUSTOM_TS(M_SESSION_RETURN($m_close),20)", "2023-01-01"))
 
 
 class MinuteQuickRunTest(unittest.TestCase):
