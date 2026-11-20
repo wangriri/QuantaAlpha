@@ -2,7 +2,7 @@ import React from 'react';
 import { Card, CardContent } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { ExecutionProgress } from '@/types';
-import { Sparkles, Brain, TrendingUp, CheckCircle2 } from 'lucide-react';
+import { Sparkles, Brain, TrendingUp, CheckCircle2, Square, AlertTriangle } from 'lucide-react';
 
 interface ProgressSidebarProps {
   progress: ExecutionProgress;
@@ -15,11 +15,14 @@ const phaseConfig = {
   backtesting: { icon: TrendingUp, label: '回测中', color: 'text-green-400' },
   analyzing: { icon: Brain, label: '分析结果', color: 'text-cyan-400' },
   completed: { icon: CheckCircle2, label: '完成', color: 'text-success' },
+  cancelled: { icon: Square, label: '已停止', color: 'text-muted-foreground' },
+  failed: { icon: AlertTriangle, label: '运行失败', color: 'text-destructive' },
 };
 
 export const ProgressSidebar: React.FC<ProgressSidebarProps> = ({ progress }) => {
-  const currentPhase = phaseConfig[progress.phase];
+  const currentPhase = phaseConfig[progress.phase] || phaseConfig.failed;
   const Icon = currentPhase.icon;
+  const progressValue = Number.isFinite(progress.progress) ? progress.progress : 0;
 
   return (
     <div className="space-y-4">
@@ -37,7 +40,7 @@ export const ProgressSidebar: React.FC<ProgressSidebarProps> = ({ progress }) =>
               </div>
             </div>
             <Badge variant="default" className="animate-pulse">
-              {progress.progress.toFixed(0)}%
+              {progressValue.toFixed(0)}%
             </Badge>
           </div>
 
@@ -45,7 +48,7 @@ export const ProgressSidebar: React.FC<ProgressSidebarProps> = ({ progress }) =>
           <div className="relative h-2 rounded-full overflow-hidden bg-secondary/30 mb-2">
             <div
               className="absolute left-0 top-0 h-full progress-gradient transition-all duration-500"
-              style={{ width: `${progress.progress}%` }}
+              style={{ width: `${progressValue}%` }}
             />
           </div>
         </CardContent>
