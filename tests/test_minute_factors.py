@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from quantaalpha.factors.minute.engine import MinuteFactorEngine, _compile_expression
+from quantaalpha.factors.minute.checkpoint import MinuteCheckpointStore
 from quantaalpha.factors.coder.expr_parser import parse_expression
 from pymongo.errors import AutoReconnect
 import yaml
@@ -246,6 +247,44 @@ class MinuteEngineTest(unittest.TestCase):
             self.assertEqual(resumed_engine.last_report.resumed_stocks, 2)
             self.assertEqual(resumed_engine.last_report.computed_stocks, 0)
             self.assertGreater(resumed_engine.last_report.checkpoint_bytes, 0)
+
+    def test_checkpoint_reuses_and_remaps_reordered_reducers(self):
+        dates = pd.to_datetime(["2024-01-02", "2024-01-03"])
+        instruments = ["sh600000"]
+        with TemporaryDirectory() as folder:
+            first = MinuteCheckpointStore(
+                reducers=["REDUCER_B", "REDUCER_A"],
+                dates=dates,
+                instruments=instruments,
+                row_count=2,
+                root=folder,
+            )
+            first.save(
+                "sh600000",
+                dates,
+                valid_days=2,
+                issue_counts={},
+                values={
+                    "$minute_result_0": np.array([10.0, 11.0]),  # REDUCER_B
+                    "$minute_result_1": np.array([20.0, 21.0]),  # REDUCER_A
+                },
+            )
+            first_path = first.path
+            first.close()
+
+            reordered = MinuteCheckpointStore(
+                reducers=["REDUCER_A", "REDUCER_B"],
+                dates=dates,
+                instruments=instruments,
+                row_count=2,
+                root=folder,
+            )
+            saved = reordered.load("sh600000", dates)
+            self.assertEqual(reordered.path, first_path)
+            self.assertIsNotNone(saved)
+            np.testing.assert_array_equal(saved.values["$minute_result_0"], [20.0, 21.0])
+            np.testing.assert_array_equal(saved.values["$minute_result_1"], [10.0, 11.0])
+            reordered.close()
 
     def test_failed_run_keeps_each_completed_stock_for_next_run(self):
         class FailingSecondStockProvider(FakeStreamingProvider):

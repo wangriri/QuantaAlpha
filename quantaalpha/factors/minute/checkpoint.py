@@ -16,6 +16,7 @@ import pandas as pd
 
 CHECKPOINT_FORMAT_VERSION = 1
 DEFAULT_MAX_AGE_DAYS = 7
+_TEMP_VALUE_PREFIX = "$minute_result_"
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,57 @@ def _cleanup_expired(root: Path, max_age_days: int = DEFAULT_MAX_AGE_DAYS) -> No
             continue
 
 
+def _normalized_payload(payload: Mapping[str, object]) -> dict[str, object]:
+    normalized = dict(payload)
+    normalized["reducers"] = sorted(str(item) for item in payload.get("reducers", []))
+    return normalized
+
+
+def _read_checkpoint_metadata(path: Path) -> tuple[str, dict[str, object], int] | None:
+    try:
+        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = dict(connection.execute("SELECT key, value FROM metadata"))
+            stock_count = int(connection.execute("SELECT COUNT(*) FROM stocks").fetchone()[0])
+        finally:
+            connection.close()
+        return str(rows.get("signature", "")), json.loads(rows["payload"]), stock_count
+    except (json.JSONDecodeError, KeyError, sqlite3.Error, ValueError):
+        return None
+
+
+def _compatible_legacy_checkpoint(root: Path, payload: Mapping[str, object]) -> Path | None:
+    expected = _normalized_payload(payload)
+    candidates: list[tuple[int, float, Path]] = []
+    for path in root.glob("*.sqlite3"):
+        metadata = _read_checkpoint_metadata(path)
+        if metadata is None or _normalized_payload(metadata[1]) != expected:
+            continue
+        candidates.append((metadata[2], path.stat().st_mtime, path))
+    return max(candidates, default=None, key=lambda item: (item[0], item[1]))[2] if candidates else None
+
+
+def _remap_temp_values(
+    values: Mapping[str, np.ndarray],
+    source_reducers: Sequence[str],
+    target_reducers: Sequence[str],
+) -> dict[str, np.ndarray]:
+    if list(source_reducers) == list(target_reducers):
+        return dict(values)
+    target_index = {reducer: index for index, reducer in enumerate(target_reducers)}
+    if set(source_reducers) != set(target_reducers) or len(target_index) != len(target_reducers):
+        raise ValueError("Cannot remap incompatible minute checkpoint reducers")
+    remapped: dict[str, np.ndarray] = {}
+    for name, value in values.items():
+        if not name.startswith(_TEMP_VALUE_PREFIX):
+            remapped[name] = value
+            continue
+        source_index = int(name[len(_TEMP_VALUE_PREFIX):])
+        reducer = source_reducers[source_index]
+        remapped[f"{_TEMP_VALUE_PREFIX}{target_index[reducer]}"] = value
+    return remapped
+
+
 class MinuteCheckpointStore:
     """Durable per-stock minute results; never stores raw minute bars."""
 
@@ -63,9 +115,10 @@ class MinuteCheckpointStore:
         self.root = _checkpoint_root(root)
         self.root.mkdir(parents=True, exist_ok=True)
         _cleanup_expired(self.root)
+        self.reducers = list(reducers)
         payload = {
             "version": CHECKPOINT_FORMAT_VERSION,
-            "reducers": list(reducers),
+            "reducers": sorted(self.reducers),
             "dates": _dates_digest(dates),
             "instruments": hashlib.sha256("\n".join(sorted(instruments)).encode()).hexdigest(),
             "row_count": int(row_count),
@@ -73,7 +126,8 @@ class MinuteCheckpointStore:
         self.signature = hashlib.sha256(
             json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()
         ).hexdigest()
-        self.path = self.root / f"{self.signature[:24]}.sqlite3"
+        canonical_path = self.root / f"{self.signature[:24]}.sqlite3"
+        self.path = canonical_path if canonical_path.exists() else (_compatible_legacy_checkpoint(self.root, payload) or canonical_path)
         self.connection = sqlite3.connect(self.path)
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA synchronous=NORMAL")
@@ -95,16 +149,25 @@ class MinuteCheckpointStore:
         existing = self.connection.execute(
             "SELECT value FROM metadata WHERE key='signature'"
         ).fetchone()
-        if existing is not None and existing[0] != self.signature:
-            raise RuntimeError(f"Minute checkpoint signature mismatch: {self.path}")
-        self.connection.execute(
-            "INSERT OR REPLACE INTO metadata(key, value) VALUES('signature', ?)",
-            (self.signature,),
-        )
-        self.connection.execute(
-            "INSERT OR REPLACE INTO metadata(key, value) VALUES('payload', ?)",
-            (json.dumps(payload, ensure_ascii=False, sort_keys=True),),
-        )
+        stored_payload_row = self.connection.execute(
+            "SELECT value FROM metadata WHERE key='payload'"
+        ).fetchone()
+        if stored_payload_row is not None:
+            stored_payload = json.loads(stored_payload_row[0])
+            if _normalized_payload(stored_payload) != _normalized_payload(payload):
+                raise RuntimeError(f"Minute checkpoint signature mismatch: {self.path}")
+            self.storage_reducers = [str(item) for item in stored_payload.get("reducers", [])]
+        else:
+            self.storage_reducers = list(payload["reducers"])
+            self.connection.execute(
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES('payload', ?)",
+                (json.dumps(payload, ensure_ascii=False, sort_keys=True),),
+            )
+        if existing is None:
+            self.connection.execute(
+                "INSERT INTO metadata(key, value) VALUES('signature', ?)",
+                (self.signature,),
+            )
         self.connection.commit()
 
     def load(self, instrument: str, dates: Sequence[pd.Timestamp]) -> StockCheckpoint | None:
@@ -116,6 +179,7 @@ class MinuteCheckpointStore:
             return None
         with np.load(io.BytesIO(row[3]), allow_pickle=False) as archive:
             values = {name: archive[name].astype(np.float64, copy=False) for name in archive.files}
+        values = _remap_temp_values(values, self.storage_reducers, self.reducers)
         if any(len(value) != len(dates) for value in values.values()):
             return None
         return StockCheckpoint(
@@ -132,10 +196,11 @@ class MinuteCheckpointStore:
         issue_counts: Mapping[str, int],
         values: Mapping[str, np.ndarray],
     ) -> None:
+        storage_values = _remap_temp_values(values, self.reducers, self.storage_reducers)
         buffer = io.BytesIO()
         np.savez_compressed(
             buffer,
-            **{name: np.asarray(value, dtype=np.float64) for name, value in values.items()},
+            **{name: np.asarray(value, dtype=np.float64) for name, value in storage_values.items()},
         )
         self.connection.execute(
             """
