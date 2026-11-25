@@ -62,6 +62,29 @@ PROMPT_PACK_LABELS = {
     "zh_quant_v1": "中文优化版",
     "en_default": "英文原版",
 }
+MINUTE_CHECKPOINT_START_RE = re.compile(
+    r"Minute stock checkpoint: resumed (\d+), pending \d+, total (\d+)"
+)
+MINUTE_CHECKPOINT_PROGRESS_RE = re.compile(
+    r"Minute stock checkpoint progress: (\d+)/(\d+) stocks"
+)
+
+
+def _parse_minute_stock_progress(line: str) -> Optional[tuple[int, int]]:
+    match = MINUTE_CHECKPOINT_PROGRESS_RE.search(line)
+    if match is None:
+        match = MINUTE_CHECKPOINT_START_RE.search(line)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _format_eta(seconds: float) -> str:
+    if seconds < 3600:
+        return f"{max(1, round(seconds / 60))}分钟"
+    return f"{seconds / 3600:.1f}小时"
+
+
 PROMPT_FLOW_NODES = [
     {
         "id": "planning",
@@ -1828,6 +1851,8 @@ async def _run_mining(task_id: str, req: MiningStartRequest, resume_session: Opt
         # Stream stdout line by line
         line_count = 0
         current_phase = "planning"
+        minute_progress_started_at: float | None = None
+        minute_progress_start_completed = 0
 
         # Noisy patterns to suppress (shared with backtest)
         _MINING_NOISE = (
@@ -1873,6 +1898,36 @@ async def _run_mining(task_id: str, req: MiningStartRequest, resume_session: Opt
                 task["sessionPath"] = session_path
                 task["updatedAt"] = _now()
                 _persist_mining_tasks()
+
+            minute_stock_progress = _parse_minute_stock_progress(line)
+            if minute_stock_progress is not None:
+                completed_stocks, total_stocks = minute_stock_progress
+                now = asyncio.get_running_loop().time()
+                if minute_progress_started_at is None:
+                    minute_progress_started_at = now
+                    minute_progress_start_completed = completed_stocks
+                newly_completed = completed_stocks - minute_progress_start_completed
+                elapsed = max(0.0, now - minute_progress_started_at)
+                speed = newly_completed / elapsed * 60 if elapsed > 0 and newly_completed > 0 else 0.0
+                detail = f"分钟数据：{completed_stocks}/{total_stocks}只"
+                if speed > 0:
+                    remaining_seconds = max(0, total_stocks - completed_stocks) / (speed / 60)
+                    detail += f"，{speed:.1f}只/分钟，预计剩余{_format_eta(remaining_seconds)}"
+                current_phase = "backtesting"
+                task["progress"].update({
+                    "phase": current_phase,
+                    "progress": round(completed_stocks / total_stocks * 100, 2) if total_stocks else 0,
+                    "message": detail,
+                    "timestamp": _now(),
+                })
+                task["updatedAt"] = _now()
+                _persist_mining_tasks()
+                await _broadcast(task_id, {
+                    "type": "progress",
+                    "taskId": task_id,
+                    "data": task["progress"],
+                    "timestamp": _now(),
+                })
 
             # Detect phase from log messages
             new_phase = current_phase

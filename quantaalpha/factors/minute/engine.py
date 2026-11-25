@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -273,6 +274,7 @@ class MinuteFactorEngine:
 
                 with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="minute-stock") as executor:
                     futures = [executor.submit(calculate_stock, job) for job in pending_jobs]
+                    last_progress_log_at = time.monotonic()
                     for future in as_completed(futures):
                         instrument, positions, stock_dates, stock_valid, stock_issues, stock_values = future.result()
                         valid += stock_valid
@@ -288,11 +290,17 @@ class MinuteFactorEngine:
                                 stock_issues,
                                 stock_values,
                             )
-                            if computed_stocks % 50 == 0 or computed_stocks == len(pending_jobs):
+                            now = time.monotonic()
+                            if (
+                                computed_stocks % 10 == 0
+                                or now - last_progress_log_at >= 60
+                                or computed_stocks == len(pending_jobs)
+                            ):
                                 logger.info(
                                     "Minute stock checkpoint progress: "
                                     f"{resumed_stocks + computed_stocks}/{len(jobs)} stocks"
                                 )
+                                last_progress_log_at = now
                 if checkpoint is not None:
                     checkpoint.mark_complete()
                     checkpoint_bytes = checkpoint.size_bytes()

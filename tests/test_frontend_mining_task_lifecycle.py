@@ -58,6 +58,25 @@ class MiningTaskLifecycleTests(unittest.TestCase):
             asyncio.run(self.backend.end_mining(task_id))
         self.assertEqual(error.exception.status_code, 409)
 
+    def test_minute_checkpoint_progress_lines_are_parsed(self):
+        self.assertEqual(
+            self.backend._parse_minute_stock_progress(
+                "Minute stock checkpoint: resumed 71, pending 5237, total 5308; path=/tmp/x"
+            ),
+            (71, 5308),
+        )
+        self.assertEqual(
+            self.backend._parse_minute_stock_progress(
+                "Minute stock checkpoint progress: 121/5308 stocks"
+            ),
+            (121, 5308),
+        )
+        self.assertIsNone(self.backend._parse_minute_stock_progress("ordinary log line"))
+
+    def test_eta_format_is_readable(self):
+        self.assertEqual(self.backend._format_eta(1800), "30分钟")
+        self.assertEqual(self.backend._format_eta(5400), "1.5小时")
+
 
 if __name__ == "__main__":
     unittest.main()
