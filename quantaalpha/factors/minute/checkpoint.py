@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 
-CHECKPOINT_FORMAT_VERSION = 1
+CHECKPOINT_FORMAT_VERSION = 2
 DEFAULT_MAX_AGE_DAYS = 7
 _TEMP_VALUE_PREFIX = "$minute_result_"
 
@@ -111,6 +111,7 @@ class MinuteCheckpointStore:
         instruments: Sequence[str],
         row_count: int,
         root: str | Path | None = None,
+        execution_plan: str = "full_day",
     ):
         self.root = _checkpoint_root(root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -122,6 +123,7 @@ class MinuteCheckpointStore:
             "dates": _dates_digest(dates),
             "instruments": hashlib.sha256("\n".join(sorted(instruments)).encode()).hexdigest(),
             "row_count": int(row_count),
+            "execution_plan": str(execution_plan),
         }
         self.signature = hashlib.sha256(
             json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()

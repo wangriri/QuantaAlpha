@@ -4,7 +4,7 @@ import os
 import re
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Iterable, Mapping
@@ -20,6 +20,7 @@ from quantaalpha.log import logger
 from . import operators
 from .checkpoint import MinuteCheckpointStore
 from .mongo_reader import MINUTE_COLUMNS, MinuteDataIssue, MongoMinuteProvider, is_sh_sz_a_share
+from .window_plan import MinuteWindow, infer_minute_window_plan
 
 
 MINUTE_FIELD_PATTERN = re.compile(r"\$m_(?:open|high|low|close|pre_close|volume|amount)\b")
@@ -94,6 +95,10 @@ class MinuteExecutionReport:
     computed_stocks: int = 0
     checkpoint_path: str | None = None
     checkpoint_bytes: int = 0
+    window_plan: str = "full_day"
+    process_workers: int = 1
+    elapsed_seconds: float = 0.0
+    mongo_read_seconds: float = 0.0
 
     @property
     def coverage(self) -> float:
@@ -110,7 +115,74 @@ class MinuteExecutionReport:
             "computed_stocks": self.computed_stocks,
             "checkpoint_path": self.checkpoint_path,
             "checkpoint_bytes": self.checkpoint_bytes,
+            "window_plan": self.window_plan,
+            "process_workers": self.process_workers,
+            "elapsed_seconds": self.elapsed_seconds,
+            "mongo_read_seconds": self.mongo_read_seconds,
+            "stocks_per_minute": (
+                self.computed_stocks * 60.0 / self.elapsed_seconds
+                if self.elapsed_seconds > 0 else 0.0
+            ),
+            "mean_stock_read_seconds": (
+                self.mongo_read_seconds / self.computed_stocks
+                if self.computed_stocks else 0.0
+            ),
         }
+
+
+def _calculate_stock(
+    provider,
+    job,
+    required_fields: list[str],
+    reducers: list[str],
+    temp_names: dict[str, str],
+    minute_windows: tuple[MinuteWindow, ...] | None,
+):
+    instrument, positions, stock_dates = job
+    date_offset = {date: offset for offset, date in enumerate(stock_dates)}
+    frames = []
+    stock_issues: Counter = Counter()
+    read_started = time.monotonic()
+    for day in provider.iter_stock_days(
+        instrument, stock_dates, required_fields, minute_windows=minute_windows
+    ):
+        for issue in day.issues:
+            stock_issues[issue.reason.split(":", 1)[0]] += 1
+        if not day.frame.empty:
+            frames.append(day.frame)
+    read_seconds = time.monotonic() - read_started
+    if not frames:
+        empty_values = {
+            temp_name: np.full(len(stock_dates), np.nan, dtype=np.float64)
+            for temp_name in temp_names.values()
+        }
+        return instrument, positions, stock_dates, 0, stock_issues, empty_values, read_seconds
+
+    stock_frame = pd.concat(frames, copy=False)
+    stock_index = stock_frame.index.droplevel("minute").unique()
+    stock_values = {}
+    for call in reducers:
+        temp_name = temp_names[call]
+        value = _as_daily_series(_evaluate(call, stock_frame), stock_index, temp_name)
+        aligned = np.full(len(stock_dates), np.nan, dtype=np.float64)
+        for index, item in value.items():
+            aligned[date_offset[pd.Timestamp(index[0]).normalize()]] = float(item)
+        stock_values[temp_name] = aligned
+    return instrument, positions, stock_dates, len(frames), stock_issues, stock_values, read_seconds
+
+
+_PROCESS_PROVIDER = None
+
+
+def _initialize_process_provider() -> None:
+    global _PROCESS_PROVIDER
+    _PROCESS_PROVIDER = MongoMinuteProvider()
+
+
+def _calculate_mongo_stock_process(job, required_fields, reducers, temp_names, minute_windows):
+    return _calculate_stock(
+        _PROCESS_PROVIDER, job, required_fields, reducers, temp_names, minute_windows
+    )
 
 
 class MinuteFactorEngine:
@@ -120,12 +192,18 @@ class MinuteFactorEngine:
         self,
         provider=None,
         max_workers: int | None = None,
+        process_workers: int | None = None,
         checkpoint_dir: str | os.PathLike | None = None,
         checkpoint_enabled: bool | None = None,
     ):
         self.provider = provider
         configured_workers = max_workers if max_workers is not None else os.environ.get("MINUTE_READ_WORKERS", "4")
         self.max_workers = max(1, min(int(configured_workers), 4))
+        configured_processes = (
+            process_workers if process_workers is not None
+            else os.environ.get("MINUTE_PROCESS_WORKERS", "4")
+        )
+        self.process_workers = max(1, min(int(configured_processes), 4))
         self.checkpoint_dir = checkpoint_dir
         self.checkpoint_enabled = (
             checkpoint_enabled
@@ -172,6 +250,7 @@ class MinuteFactorEngine:
             raise KeyError(f"Missing daily fields: {sorted(missing)}")
 
     def calculate_many(self, expressions: Mapping[str, str], daily_frame: pd.DataFrame) -> pd.DataFrame:
+        calculation_started = time.monotonic()
         if not isinstance(daily_frame.index, pd.MultiIndex) or not {"datetime", "instrument"}.issubset(daily_frame.index.names):
             raise ValueError("daily_frame must use a (datetime, instrument) MultiIndex")
         minute_expressions = {name: expr for name, expr in expressions.items() if contains_minute_expression(expr)}
@@ -183,12 +262,15 @@ class MinuteFactorEngine:
         reducers_by_expression = {name: _minute_reducer_calls(expr) for name, expr in minute_expressions.items()}
         unique_reducers = list(dict.fromkeys(call for calls in reducers_by_expression.values() for call in calls))
         required_fields = sorted({field for call in unique_reducers for field in MINUTE_FIELD_PATTERN.findall(call)})
+        window_plan = infer_minute_window_plan(unique_reducers)
+        minute_windows = window_plan.windows
         temp_names = {call: f"$minute_result_{index}" for index, call in enumerate(unique_reducers)}
         dates = pd.DatetimeIndex(daily_frame.index.get_level_values("datetime").unique()).sort_values()
         minute_values = {name: [] for name in temp_names.values()}
         issues: list[MinuteDataIssue] = []
         requested = valid = 0
         resumed_stocks = computed_stocks = checkpoint_bytes = 0
+        mongo_read_seconds = 0.0
         checkpoint_path = None
 
         provider = self._provider()
@@ -209,38 +291,9 @@ class MinuteFactorEngine:
             for call in temp_names:
                 _compile_expression(call, minute_column_key)
 
-            def calculate_stock(job):
-                instrument, positions, stock_dates = job
-                date_offset = {date: offset for offset, date in enumerate(stock_dates)}
-                frames = []
-                stock_issues: Counter = Counter()
-                for day in provider.iter_stock_days(instrument, stock_dates, required_fields):
-                    for issue in day.issues:
-                        stock_issues[issue.reason.split(":", 1)[0]] += 1
-                    if not day.frame.empty:
-                        frames.append(day.frame)
-                if not frames:
-                    empty_values = {
-                        temp_name: np.full(len(stock_dates), np.nan, dtype=np.float64)
-                        for temp_name in temp_names.values()
-                    }
-                    return instrument, positions, stock_dates, 0, stock_issues, empty_values
-
-                # Keep only one stock's requested history in memory. Minute operators
-                # already group by (date, instrument), so all valid days can be
-                # evaluated in one vectorized call without crossing day boundaries.
-                stock_frame = pd.concat(frames, copy=False)
-                stock_index = stock_frame.index.droplevel("minute").unique()
-                stock_values = {}
-                for call, temp_name in temp_names.items():
-                    value = _as_daily_series(_evaluate(call, stock_frame), stock_index, temp_name)
-                    aligned = np.full(len(stock_dates), np.nan, dtype=np.float64)
-                    for index, item in value.items():
-                        aligned[date_offset[pd.Timestamp(index[0]).normalize()]] = float(item)
-                    stock_values[temp_name] = aligned
-                return instrument, positions, stock_dates, len(frames), stock_issues, stock_values
-
             workers = min(self.max_workers, len(jobs)) or 1
+            processes = min(self.process_workers, len(jobs)) or 1
+            use_processes = processes > 1 and isinstance(provider, MongoMinuteProvider)
             checkpoint = None
             try:
                 if self.checkpoint_enabled and jobs:
@@ -250,6 +303,7 @@ class MinuteFactorEngine:
                         instruments=[job[0] for job in jobs],
                         row_count=len(daily_frame),
                         root=self.checkpoint_dir,
+                        execution_plan=window_plan.signature_value(),
                     )
                     checkpoint_path = str(checkpoint.path)
 
@@ -272,11 +326,42 @@ class MinuteFactorEngine:
                         f"total {len(jobs)}; path={checkpoint.path}"
                     )
 
-                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="minute-stock") as executor:
-                    futures = [executor.submit(calculate_stock, job) for job in pending_jobs]
+                executor_type = ProcessPoolExecutor if use_processes else ThreadPoolExecutor
+                executor_kwargs = (
+                    {"max_workers": processes, "initializer": _initialize_process_provider}
+                    if use_processes else
+                    {"max_workers": workers, "thread_name_prefix": "minute-stock"}
+                )
+                logger.info(
+                    "Minute execution plan: "
+                    f"window={window_plan.signature_value()}, reason={window_plan.reason}, "
+                    f"mode={'process' if use_processes else 'thread'}, "
+                    f"workers={processes if use_processes else workers}"
+                )
+                with executor_type(**executor_kwargs) as executor:
+                    if use_processes:
+                        futures = [
+                            executor.submit(
+                                _calculate_mongo_stock_process, job, required_fields,
+                                unique_reducers, temp_names, minute_windows,
+                            )
+                            for job in pending_jobs
+                        ]
+                    else:
+                        futures = [
+                            executor.submit(
+                                _calculate_stock, provider, job, required_fields,
+                                unique_reducers, temp_names, minute_windows,
+                            )
+                            for job in pending_jobs
+                        ]
                     last_progress_log_at = time.monotonic()
                     for future in as_completed(futures):
-                        instrument, positions, stock_dates, stock_valid, stock_issues, stock_values = future.result()
+                        (
+                            instrument, positions, stock_dates, stock_valid, stock_issues,
+                            stock_values, stock_read_seconds,
+                        ) = future.result()
+                        mongo_read_seconds += stock_read_seconds
                         valid += stock_valid
                         issue_counts.update(stock_issues)
                         computed_stocks += 1
@@ -315,7 +400,9 @@ class MinuteFactorEngine:
                 date_slice = daily_frame.xs(date, level="datetime", drop_level=False)
                 instruments = [item for item in date_slice.index.get_level_values("instrument").unique() if is_sh_sz_a_share(item)]
                 requested += len(instruments)
-                day = provider.load_day(date, instruments, required_fields)
+                day = provider.load_day(
+                    date, instruments, required_fields, minute_windows=minute_windows
+                )
                 issues.extend(day.issues)
                 if day.frame.empty:
                     continue
@@ -346,6 +433,10 @@ class MinuteFactorEngine:
             computed_stocks,
             checkpoint_path,
             checkpoint_bytes,
+            window_plan.signature_value(),
+            processes if 'processes' in locals() and use_processes else 1,
+            time.monotonic() - calculation_started,
+            mongo_read_seconds,
         )
         return pd.DataFrame(results, index=enriched.index)
 

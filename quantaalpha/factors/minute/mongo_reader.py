@@ -10,6 +10,8 @@ import pandas as pd
 
 from quantaalpha.factors.data_template.mongo_daily_pv import ts_code_to_instrument
 
+from .window_plan import MinuteWindow, expected_bars_for_windows
+
 
 PRICE_FIELDS = {"open", "high", "low", "close", "pre_close"}
 SOURCE_FIELDS = PRICE_FIELDS | {"vol", "amount"}
@@ -215,6 +217,7 @@ class MongoMinuteProvider:
         instrument: str,
         trade_dates: Iterable[str | pd.Timestamp],
         minute_columns: Iterable[str],
+        minute_windows: tuple[MinuteWindow, ...] | None = None,
     ) -> Iterator[MinuteDayResult]:
         """Stream one indexed time-range cursor per stock; hold only one day of bars in memory."""
         from pymongo.errors import AutoReconnect
@@ -239,6 +242,8 @@ class MongoMinuteProvider:
             current_rows: list[dict] = []
             try:
                 query = {"trade_time": {"$gte": start.strftime("%Y-%m-%d"), "$lt": end_exclusive}}
+                if minute_windows is not None:
+                    query["$expr"] = _mongo_time_window_expression(minute_windows)
                 cursor = collection.find(query, projection).sort("trade_time", 1).batch_size(1000)
                 for row in cursor:
                     date = pd.to_datetime(str(row.get("trade_time", ""))[:10], errors="coerce")
@@ -247,7 +252,10 @@ class MongoMinuteProvider:
                     date = date.normalize()
                     if current_date is not None and date != current_date:
                         if current_date in requested:
-                            yield self._finish_stock_day(current_rows, current_date, instrument, source_fields, columns, factors)
+                            yield self._finish_stock_day(
+                                current_rows, current_date, instrument, source_fields, columns,
+                                factors, minute_windows,
+                            )
                             seen.add(current_date)
                             failures = 0
                         start = current_date + pd.Timedelta(days=1)
@@ -255,7 +263,10 @@ class MongoMinuteProvider:
                     current_date = date
                     current_rows.append(row)
                 if current_date is not None and current_date in requested:
-                    yield self._finish_stock_day(current_rows, current_date, instrument, source_fields, columns, factors)
+                    yield self._finish_stock_day(
+                        current_rows, current_date, instrument, source_fields, columns,
+                        factors, minute_windows,
+                    )
                     seen.add(current_date)
                 break
             except AutoReconnect:
@@ -273,8 +284,10 @@ class MongoMinuteProvider:
     def _finish_stock_day(
         self, rows: list[dict], date: pd.Timestamp, instrument: str,
         source_fields: set[str], columns: list[str], factors: dict[pd.Timestamp, float],
+        minute_windows: tuple[MinuteWindow, ...] | None = None,
     ) -> MinuteDayResult:
-        result = normalize_minute_documents(rows, date, instrument, source_fields, self.expected_bars)
+        expected_bars = expected_bars_for_windows(minute_windows, self.expected_bars)
+        result = normalize_minute_documents(rows, date, instrument, source_fields, expected_bars)
         if result.frame.empty:
             return result
         frame = result.frame.rename(columns={value: key for key, value in MINUTE_COLUMNS.items()})
@@ -291,6 +304,7 @@ class MongoMinuteProvider:
         trade_date: str | pd.Timestamp,
         instruments: Iterable[str],
         minute_columns: Iterable[str],
+        minute_windows: tuple[MinuteWindow, ...] | None = None,
     ) -> MinuteDayResult:
         date = pd.Timestamp(trade_date).normalize()
         instruments = [str(item) for item in instruments if is_sh_sz_a_share(str(item))]
@@ -301,11 +315,17 @@ class MongoMinuteProvider:
         date_values = [date.strftime("%Y%m%d"), date.strftime("%Y-%m-%d")]
         projection = {"_id": 0, "trade_time": 1, "trade_date": 1, **{name: 1 for name in source_fields}}
         for instrument, ts_code in zip(instruments, ts_codes):
+            query = {"trade_date": {"$in": date_values}}
+            if minute_windows is not None:
+                query["$expr"] = _mongo_time_window_expression(minute_windows)
             rows = self._read_rows(
                 self.minute_db[self._collection(ts_code)],
-                {"trade_date": {"$in": date_values}}, projection,
+                query, projection,
             )
-            result = normalize_minute_documents(rows, date, instrument, source_fields, self.expected_bars)
+            result = normalize_minute_documents(
+                rows, date, instrument, source_fields,
+                expected_bars_for_windows(minute_windows, self.expected_bars),
+            )
             if result.frame.empty:
                 issues.extend(result.issues)
                 continue
@@ -320,3 +340,18 @@ class MongoMinuteProvider:
             output.append(frame[list(minute_columns)])
         merged = pd.concat(output).sort_index() if output else pd.DataFrame(columns=list(minute_columns))
         return MinuteDayResult(merged, issues)
+
+
+def _mongo_time_window_expression(windows: tuple[MinuteWindow, ...]) -> dict:
+    """Match HH:MM in both `YYYY-mm-dd HH:MM` and `YYYY-mm-ddTHH:MM` strings."""
+    clock = {"$substrBytes": [{"$toString": "$trade_time"}, 11, 5]}
+    clauses = [
+        {
+            "$and": [
+                {"$gte": [clock, f"{item.start_hhmm // 100:02d}:{item.start_hhmm % 100:02d}"]},
+                {"$lte": [clock, f"{item.end_hhmm // 100:02d}:{item.end_hhmm % 100:02d}"]},
+            ]
+        }
+        for item in windows
+    ]
+    return clauses[0] if len(clauses) == 1 else {"$or": clauses}

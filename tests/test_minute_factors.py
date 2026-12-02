@@ -17,6 +17,11 @@ from pymongo.errors import AutoReconnect
 import yaml
 
 from quantaalpha.factors.minute.mongo_reader import MongoMinuteProvider, MinuteDayResult, is_sh_sz_a_share, normalize_minute_documents
+from quantaalpha.factors.minute.window_plan import (
+    MinuteWindow,
+    expected_bars_for_windows,
+    infer_minute_window_plan,
+)
 from quantaalpha.factors.minute.quick_run import prepare_quick_run
 from quantaalpha.factors.coder.factor import stage_minute_debug_hdf
 from quantaalpha.evaluation.source_window import (
@@ -40,8 +45,8 @@ class FakeProvider:
     def __init__(self):
         self.calls = []
 
-    def load_day(self, trade_date, instruments, minute_columns):
-        self.calls.append((pd.Timestamp(trade_date), tuple(instruments), tuple(minute_columns)))
+    def load_day(self, trade_date, instruments, minute_columns, minute_windows=None):
+        self.calls.append((pd.Timestamp(trade_date), tuple(instruments), tuple(minute_columns), minute_windows))
         frames = []
         for offset, instrument in enumerate(instruments):
             base = 10 + offset + pd.Timestamp(trade_date).day
@@ -54,8 +59,8 @@ class FakeStreamingProvider:
     def __init__(self):
         self.calls = []
 
-    def iter_stock_days(self, instrument, trade_dates, minute_columns):
-        self.calls.append((instrument, len(trade_dates)))
+    def iter_stock_days(self, instrument, trade_dates, minute_columns, minute_windows=None):
+        self.calls.append((instrument, len(trade_dates), minute_windows))
         for date in trade_dates:
             frame = minute_frame(pd.Timestamp(date).strftime("%Y-%m-%d"), instrument, [10, 11, 12])
             yield MinuteDayResult(frame[list(minute_columns)], [])
@@ -73,6 +78,31 @@ class MinuteOperatorTest(unittest.TestCase):
         values = minute_frame("2024-01-02", "sz000001", [10, 11, 12])["$m_close"]
         result = M_SESSION_RETURN(M_SLICE(values, 930, 932))
         self.assertAlmostEqual(result.iloc[0], 0.2)
+
+
+class MinuteWindowPlanTest(unittest.TestCase):
+    def test_tail_slice_is_inferred_dynamically(self):
+        plan = infer_minute_window_plan([
+            "M_SESSION_RETURN(M_SLICE($m_close, 1400, 1500))"
+        ])
+        self.assertEqual(plan.windows, (MinuteWindow(1400, 1500),))
+        self.assertEqual(expected_bars_for_windows(plan.windows), 61)
+
+    def test_multiple_formula_windows_are_merged(self):
+        plan = infer_minute_window_plan([
+            "M_SESSION_RETURN(M_SLICE($m_close, 930, 1000))",
+            "M_SESSION_SUM(M_SLICE($m_volume, 1430, 1500))",
+        ])
+        self.assertEqual(
+            plan.windows,
+            (MinuteWindow(930, 1000), MinuteWindow(1430, 1500)),
+        )
+
+    def test_unsliced_or_unsafe_input_falls_back_to_full_day(self):
+        self.assertTrue(infer_minute_window_plan(["M_SESSION_RETURN($m_close)"]).is_full_day)
+        self.assertTrue(infer_minute_window_plan([
+            "M_SESSION_RETURN(M_SLICE(M_TS_MEAN($m_close, 5), 1400, 1500))"
+        ]).is_full_day)
 
 
 class MinuteDataQualityTest(unittest.TestCase):
@@ -193,13 +223,13 @@ class MinuteEngineTest(unittest.TestCase):
                 self.max_active = 0
                 self.lock = threading.Lock()
 
-            def iter_stock_days(self, instrument, trade_dates, minute_columns):
+            def iter_stock_days(self, instrument, trade_dates, minute_columns, minute_windows=None):
                 with self.lock:
                     self.active += 1
                     self.max_active = max(self.max_active, self.active)
                 time.sleep(0.02)
                 try:
-                    yield from super().iter_stock_days(instrument, trade_dates, minute_columns)
+                    yield from super().iter_stock_days(instrument, trade_dates, minute_columns, minute_windows)
                 finally:
                     with self.lock:
                         self.active -= 1
@@ -288,11 +318,11 @@ class MinuteEngineTest(unittest.TestCase):
 
     def test_failed_run_keeps_each_completed_stock_for_next_run(self):
         class FailingSecondStockProvider(FakeStreamingProvider):
-            def iter_stock_days(self, instrument, trade_dates, minute_columns):
+            def iter_stock_days(self, instrument, trade_dates, minute_columns, minute_windows=None):
                 if instrument == "sz000001":
-                    self.calls.append((instrument, len(trade_dates)))
+                    self.calls.append((instrument, len(trade_dates), minute_windows))
                     raise RuntimeError("simulated interrupted read")
-                yield from super().iter_stock_days(instrument, trade_dates, minute_columns)
+                yield from super().iter_stock_days(instrument, trade_dates, minute_columns, minute_windows)
 
         with TemporaryDirectory() as folder:
             interrupted_engine = MinuteFactorEngine(
@@ -318,7 +348,7 @@ class MinuteEngineTest(unittest.TestCase):
             )
 
             self.assertEqual(resumed.notna().sum(), len(self.daily))
-            self.assertEqual(resumed_provider.calls, [("sz000001", 2)])
+            self.assertEqual(resumed_provider.calls, [("sz000001", 2, None)])
             self.assertEqual(resumed_engine.last_report.resumed_stocks, 1)
             self.assertEqual(resumed_engine.last_report.computed_stocks, 1)
 
